@@ -54,6 +54,31 @@ where
     }
 }
 
+/// LMS sends some tags as either string or number depending on the source
+/// (e.g. `remote: 1` for streams), so accept any scalar as a string.
+pub fn deserialize_opt_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(match Value::deserialize(deserializer)? {
+        Value::Null => None,
+        Value::String(s) => Some(s),
+        v => Some(v.to_string()),
+    })
+}
+
+/// Number or numeric string, clamped into u8 range (LMS reports a negative
+/// mixer volume when muted). Anything unusable becomes None rather than an error.
+pub fn deserialize_opt_u8_clamped<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = Value::deserialize(deserializer)?;
+    Ok(v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        .map(|n| n.clamp(0.0, 255.0) as u8))
+}
+
 pub fn deserialize_numeric_i32<'de, D>(deserializer: D) -> Result<i32, D::Error>
 where
     D: Deserializer<'de>,

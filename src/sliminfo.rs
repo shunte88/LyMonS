@@ -42,8 +42,33 @@ use crate::deutils::{
     deserialize_bool_from_anything,
     deserialize_numeric_f64, // Used by PlayerStatus
     deserialize_numeric_i16, // Used by PlayerStatus
+    deserialize_opt_string, // Track tags that arrive as string or number
+    deserialize_opt_u8_clamped, // volume/power, negative when muted
     default_false,    // Used by Player and PlayerStatus
 };
+
+/// Parses an LMS discovery reply: 'E' then repeated key(4) len(1) value(len).
+/// Returns (port, name, version, uuid); None if truncated or no JSON port.
+fn parse_discovery_reply(buf: &[u8]) -> Option<(u16, String, String, String)> {
+    if buf.first() != Some(&b'E') {
+        return None;
+    }
+    let (mut port, mut name, mut vers, mut uuid) = (None, String::new(), String::new(), String::new());
+    let mut i = 1;
+    while i + 5 <= buf.len() {
+        let len = buf[i + 4] as usize;
+        let val = String::from_utf8_lossy(buf.get(i + 5..i + 5 + len)?).into_owned();
+        match &buf[i..i + 4] {
+            b"JSON" => port = val.trim_matches(|c: char| !c.is_ascii_digit()).parse().ok(),
+            b"NAME" => name = val,
+            b"VERS" => vers = val,
+            b"UUID" => uuid = val,
+            _ => {}
+        }
+        i += 5 + len;
+    }
+    Some((port?, name, vers, uuid))
+}
 
 pub fn value_to_i16(value: &Value) -> Result<i16, String> {
     match value {
@@ -93,47 +118,67 @@ pub struct Player {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct PlayerStatus {
+    // Every field is optional/defaulted: LMS omits keys depending on source
+    // and playlist state (e.g. no playlist_cur_index on an empty playlist).
+    #[serde(default, deserialize_with="deserialize_opt_string")]
     mode: Option<String>,
+    #[serde(default, deserialize_with="deserialize_opt_u8_clamped")]
     power: Option<u8>,
-    #[serde(deserialize_with="deserialize_numeric_f64")]
+    #[serde(default, deserialize_with="deserialize_numeric_f64")]
     time: f64,
-    #[serde(rename = "mixer volume")]
+    #[serde(default, rename = "mixer volume", deserialize_with="deserialize_opt_u8_clamped")]
     mixer_volume: Option<u8>,
-    #[serde(rename = "playlist mode")]
+    #[serde(default, rename = "playlist mode", deserialize_with="deserialize_opt_string")]
     playlist_mode: Option<String>,
-    #[serde(rename = "playlist repeat")]
+    #[serde(default, rename = "playlist repeat")]
     #[serde(deserialize_with="deserialize_numeric_i16")]
     playlist_repeat: i16,
-    #[serde(rename = "playlist shuffle")]
+    #[serde(default, rename = "playlist shuffle")]
     #[serde(deserialize_with="deserialize_numeric_i16")]
     playlist_shuffle: i16,
-    #[serde(deserialize_with="deserialize_numeric_i16")]
+    #[serde(default, deserialize_with="deserialize_numeric_i16")]
     playlist_cur_index: i16,
     playlist_loop: Option<Vec<Track>>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
 struct Track {
+    #[serde(default, deserialize_with="deserialize_opt_string")]
     album: Option<String>,
+    #[serde(default, deserialize_with="deserialize_opt_string")]
     albumartist: Option<String>,
+    #[serde(default, deserialize_with="deserialize_opt_string")]
     artist: Option<String>,
+    #[serde(default, deserialize_with="deserialize_opt_string")]
     bitrate: Option<String>,
+    #[serde(default, deserialize_with="deserialize_opt_string")]
     compilation: Option<String>, // "0"/"1"/"N"/"Y"
+    #[serde(default, deserialize_with="deserialize_opt_string")]
     composer: Option<String>,
+    #[serde(default, deserialize_with="deserialize_opt_string")]
     conductor: Option<String>,
+    #[serde(default, deserialize_with="deserialize_opt_string")]
     performer: Option<String>,
-    #[serde(deserialize_with="deserialize_numeric_f64")]
+    #[serde(default, deserialize_with="deserialize_numeric_f64")]
     duration: f64,  // intermittent receipt of quoted value - use deutil
-    #[serde(rename = "playlist index")]
+    #[serde(default, rename = "playlist index")]
     #[serde(deserialize_with="deserialize_numeric_i16")]
     playlist_index: i16,
+    #[serde(default, deserialize_with="deserialize_opt_string")]
     remote: Option<String>,
+    #[serde(default, deserialize_with="deserialize_opt_string")]
     remotetitle: Option<String>,
+    #[serde(default, deserialize_with="deserialize_opt_string")]
     samplerate: Option<String>, // "44100" etc
+    #[serde(default, deserialize_with="deserialize_opt_string")]
     samplesize: Option<String>, // "16" etc
+    #[serde(default, deserialize_with="deserialize_opt_string")]
     title: Option<String>,
+    #[serde(default, deserialize_with="deserialize_opt_string")]
     trackartist: Option<String>,
+    #[serde(default, deserialize_with="deserialize_opt_string")]
     year: Option<String>,
+    #[serde(default, deserialize_with="deserialize_opt_string")]
     coverid: Option<String>,
 }
 
@@ -382,6 +427,7 @@ pub struct LMSServer {
     pub slim_tags: String,
     pub client: SlimInfoClient,
     working: bool,
+    last_parse_error: Option<String>,
     // Fields for background polling thread management
     stop_sender: Option<mpsc::Sender<()>>,
     poll_handle: Option<JoinHandle<()>>,
@@ -416,6 +462,7 @@ impl LMSServer {
             slim_tags: "tags:lKeaArCckiqdxNTIzy".to_string(),
             client: SlimInfoClient::new(),
             working: false,
+            last_parse_error: None,
             stop_sender: None,
             poll_handle: None,
             playing_tx,
@@ -454,7 +501,8 @@ impl LMSServer {
     /// Returns false when consecutive poll failures reach UNHEALTHY_THRESHOLD.
     /// Signals that the server or player connection has been lost.
     pub fn is_healthy(&self) -> bool {
-        self.consecutive_poll_errors < UNHEALTHY_THRESHOLD
+        let poll_dead = self.poll_handle.as_ref().is_some_and(|h| h.is_finished());
+        !poll_dead && self.consecutive_poll_errors < UNHEALTHY_THRESHOLD
     }
 
     /// Returns display names of all currently known players, for diagnostic logging.
@@ -526,7 +574,7 @@ impl LMSServer {
         let start_time = Instant::now();
         let timeout_duration = Duration::from_millis(TIMEOUT_MS);
         let poll_duration = Duration::from_millis(POLL_INTERVAL_MS);
-        let mut buffer = [0u8; 128]; // simple string will be returned
+        let mut buffer = [0u8; 512]; // TLV reply: 'E' then key(4) len(1) value
         let payload="eJSON\0IPAD\0NAME\0VERS\0UUID\0".as_bytes();
 
         debug!("Attempting to discover LMS servers...");
@@ -547,28 +595,14 @@ impl LMSServer {
             match socket.recv_from(&mut buffer) {
             
                 Ok((num_bytes, src_addr)) => {
-                    // checks here buffer not 0, not first E > 4
                     debug!("Received {} bytes from {}", num_bytes, src_addr);
+                    let Some(reply) = parse_discovery_reply(&buffer[..num_bytes]) else {
+                        debug!("Ignoring malformed discovery reply from {}", src_addr);
+                        std::thread::sleep(poll_duration);
+                        continue;
+                    };
                     lms.host = src_addr.ip();
-                    let mut start_bytes = 5; // key + 1
-                    let mut stop_bytes = 1+start_bytes + buffer[start_bytes] as usize;
-                    // we should verify key is JSON
-                    let port_str = str::from_utf8(&buffer[1+start_bytes..stop_bytes]).unwrap();
-                    lms.port = port_str.trim_matches(|c: char| !c.is_ascii_digit()).parse::<u16>().unwrap();
-                    // walk the buffer, note iterator values are for documentation purposes only
-                    for _ in &["name", "vers", "uuid"] {
-                        start_bytes = stop_bytes;
-                        let key = str::from_utf8(&buffer[start_bytes..start_bytes+4]).unwrap();
-                        start_bytes += 4;
-                        stop_bytes = 1+start_bytes + buffer[start_bytes] as usize;
-                        let value  = str::from_utf8(&buffer[1+start_bytes..stop_bytes]).unwrap();
-                        match key {
-                            "NAME" => lms.name = value.to_string(),
-                            "VERS" => lms.vers = value.to_string(),
-                            "UUID" => lms.uuid = value.to_string(),
-                            &_ => break,
-                        }
-                    }
+                    (lms.port, lms.name, lms.vers, lms.uuid) = reply;
 
                     info!("LMS server ........: {}:{:?}", lms.host, lms.port);
                     info!("LMS name ..........: {}", lms.name);
@@ -625,13 +659,24 @@ impl LMSServer {
                 command,
                 params,
             ).await {
-                Ok(result) => {
-                    let status: PlayerStatus = serde_json::from_value(result)?;
-                    let slim = SlimInfo::from_status(status);
-                    self.changed = slim != self.sliminfo;
-                    self.sliminfo = slim.clone();
-                    self.maybe_emit_playing(&slim.mode.clone());
-                    self.consecutive_poll_errors = 0;
+                Ok(result) => match serde_json::from_value::<PlayerStatus>(result) {
+                    Ok(status) => {
+                        let slim = SlimInfo::from_status(status);
+                        self.changed = slim != self.sliminfo;
+                        self.sliminfo = slim.clone();
+                        self.maybe_emit_playing(&slim.mode.clone());
+                        self.consecutive_poll_errors = 0;
+                        self.last_parse_error = None;
+                    }
+                    // Server answered, so the connection is fine: keep the last good
+                    // state and keep polling. Log once per distinct error, not 5x/sec.
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if self.last_parse_error.as_deref() != Some(msg.as_str()) {
+                            error!("LMS status parse error (keeping last state): {}", msg);
+                            self.last_parse_error = Some(msg);
+                        }
+                    }
                 },
                 Err(e) => {
                     error!("Error calling 'status' on LMS Server: {}", e);
@@ -722,3 +767,51 @@ impl Drop for LMSServer {
 
 
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_status_with_numeric_remote_parses() {
+        // radio/stream track: remote is an integer, no duration
+        let v = json!({
+            "mode": "play", "time": 12.5,
+            "playlist repeat": 0, "playlist shuffle": 0, "playlist_cur_index": "0",
+            "playlist_loop": [{
+                "playlist index": 0, "title": "Some Station", "remote": 1,
+                "remotetitle": "Some Station", "bitrate": "128kb/s CBR", "year": 0
+            }]
+        });
+        let ps: PlayerStatus = serde_json::from_value(v).expect("stream status parses");
+        let t = &ps.playlist_loop.unwrap()[0];
+        assert_eq!(t.remote.as_deref(), Some("1"));
+        assert_eq!(t.year.as_deref(), Some("0"));
+        assert_eq!(t.duration, 0.0);
+    }
+
+    #[test]
+    fn sparse_status_and_muted_volume_parse() {
+        // empty playlist: no playlist_cur_index / playlist_loop; muted volume is negative
+        let ps: PlayerStatus = serde_json::from_value(json!({
+            "mode": "stop", "mixer volume": -40, "power": "1"
+        })).expect("sparse status parses");
+        assert_eq!(ps.mixer_volume, Some(0));
+        assert_eq!(ps.power, Some(1));
+        let _ = SlimInfo::from_status(ps);
+    }
+
+    #[test]
+    fn discovery_reply_parsing() {
+        let mut r = b"E".to_vec();
+        for (k, v) in [("JSON", "9000"), ("NAME", "lms"), ("VERS", "9.0.2"), ("UUID", "abc")] {
+            r.extend_from_slice(k.as_bytes());
+            r.push(v.len() as u8);
+            r.extend_from_slice(v.as_bytes());
+        }
+        assert_eq!(parse_discovery_reply(&r), Some((9000, "lms".into(), "9.0.2".into(), "abc".into())));
+        assert_eq!(parse_discovery_reply(&r[..r.len() - 2]), None); // truncated
+        assert_eq!(parse_discovery_reply(b"Ejunk"), None);
+        assert_eq!(parse_discovery_reply(b""), None);
+    }
+}
